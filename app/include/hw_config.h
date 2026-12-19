@@ -1,0 +1,12 @@
+#pragma once
+
+#include "main.h"
+
+extern I2C_HandleTypeDef hi2c1;
+extern UART_HandleTypeDef huart1;
+
+#define I2C_BUS      (&hi2c1)
+#define UART_CONSOLE (&huart1)
+
+#define BME_I2C_ADDR 0x76
+#define OLED_I2C_ADDR 0x3C

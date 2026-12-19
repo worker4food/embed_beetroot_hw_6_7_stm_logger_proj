@@ -1,0 +1,262 @@
+#include "app_main.h"
+#include "app_msg.h"
+#include "hw_config.h"
+#include "cli_console.h"
+#include "sensor_task.h"
+#include "screen_task.h"
+#include "logger_task.h"
+#include "cmsis_os.h"
+#include <stdbool.h>
+#include <stdio.h>
+#include <string.h>
+
+#define STACK_SIZE 2048
+
+typedef struct {
+    osMessageQueueId_t inbox_q;
+    osMessageQueueId_t cli_out_q;
+    osMessageQueueId_t screen_q;
+    osMessageQueueId_t logger_q;
+    float temp;
+    float press;
+    float hum;
+    bool has_temp;
+    bool has_press;
+    bool has_hum;
+    bool log_enabled;
+    bool flash_full;
+} app_ctx_t;
+
+static void init_sensor_tasks(sensor_task_cfg_t cfgs[3], const bme280_t *bme,
+                              osMutexId_t i2c_mutex, osMessageQueueId_t inbox_q);
+static void process_msg(app_ctx_t *ctx, const app_msg_t *msg);
+static void maybe_log_sample(app_ctx_t *ctx);
+
+void app_main(void *)
+{
+    bme280_t bme;
+    if (!bme280_init(&bme, I2C_BUS, BME_I2C_ADDR)) {
+        const char *err = "ERR: BME280 init failed\r\n";
+        HAL_UART_Transmit(UART_CONSOLE, (uint8_t *)err, strlen(err), HAL_MAX_DELAY);
+        osThreadExit();
+    }
+
+    osMutexId_t i2c_mutex = osMutexNew(NULL);
+    app_ctx_t ctx = {
+        .inbox_q = osMessageQueueNew(16, sizeof(app_msg_t), NULL),
+        .cli_out_q = osMessageQueueNew(8, sizeof(cli_tx_msg_t), NULL),
+        .screen_q = osMessageQueueNew(8, sizeof(screen_msg_t), NULL),
+        .logger_q = osMessageQueueNew(8, sizeof(logger_msg_t), NULL),
+        .log_enabled = true,
+    };
+
+    sensor_task_cfg_t sensor_cfgs[3];
+    init_sensor_tasks(sensor_cfgs, &bme, i2c_mutex, ctx.inbox_q);
+
+    cli_console_cfg_t cli_cfg = {
+        .huart = UART_CONSOLE,
+        .cmd_queue = ctx.inbox_q,
+        .out_queue = ctx.cli_out_q,
+    };
+
+    const osThreadAttr_t cli_task_attr = {
+        .name = "cli_task",
+        .stack_size = STACK_SIZE,
+        .priority = osPriorityNormal,
+    };
+    osThreadNew(cli_console_task, &cli_cfg, &cli_task_attr);
+
+    screen_task_cfg_t screen_cfg = {
+        .hi2c = I2C_BUS,
+        .i2c_addr = OLED_I2C_ADDR,
+        .i2c_mutex = i2c_mutex,
+        .inbox_q = ctx.screen_q,
+    };
+
+    const osThreadAttr_t screen_task_attr = {
+        .name = "screen_task",
+        .stack_size = STACK_SIZE,
+        .priority = osPriorityNormal,
+    };
+    osThreadNew(screen_task, &screen_cfg, &screen_task_attr);
+
+    logger_task_cfg_t logger_cfg = {
+        .inbox_q = ctx.logger_q,
+        .outbox_q = ctx.inbox_q,
+        .cli_out_q = ctx.cli_out_q,
+    };
+
+    const osThreadAttr_t logger_task_attr = {
+        .name = "logger_task",
+        .stack_size = STACK_SIZE,
+        .priority = osPriorityNormal,
+    };
+    osThreadNew(logger_task, &logger_cfg, &logger_task_attr);
+
+    app_msg_t msg;
+    for (;;) {
+        if (osMessageQueueGet(ctx.inbox_q, &msg, NULL, osWaitForever) == osOK) {
+            process_msg(&ctx, &msg);
+        }
+    }
+}
+
+static void init_sensor_tasks(sensor_task_cfg_t cfgs[3], const bme280_t *bme,
+                              osMutexId_t i2c_mutex, osMessageQueueId_t inbox_q)
+{
+    cfgs[0] = (sensor_task_cfg_t){ .bme = bme, .type = SENSOR_TYPE_TEMP,  .i2c_mutex = i2c_mutex, .out_queue = inbox_q, .period_ms = 1000 };
+    cfgs[1] = (sensor_task_cfg_t){ .bme = bme, .type = SENSOR_TYPE_PRESS, .i2c_mutex = i2c_mutex, .out_queue = inbox_q, .period_ms = 1000 };
+    cfgs[2] = (sensor_task_cfg_t){ .bme = bme, .type = SENSOR_TYPE_HUM,   .i2c_mutex = i2c_mutex, .out_queue = inbox_q, .period_ms = 1000 };
+
+    const osThreadAttr_t attrs[3] = {
+        { .name = "temp_task",  .stack_size = STACK_SIZE, .priority = osPriorityNormal },
+        { .name = "press_task", .stack_size = STACK_SIZE, .priority = osPriorityNormal },
+        { .name = "hum_task",   .stack_size = STACK_SIZE, .priority = osPriorityNormal },
+    };
+
+    for (int i = 0; i < 3; i++) {
+        osThreadNew(sensor_task, &cfgs[i], &attrs[i]);
+    }
+}
+
+static void process_msg(app_ctx_t *ctx, const app_msg_t *msg)
+{
+    cli_tx_msg_t out;
+    screen_msg_t scr;
+    logger_msg_t lcmd;
+
+    switch (msg->type) {
+        case APP_MSG_TEMP:
+            if (msg->sensor.ok) {
+                ctx->temp = msg->sensor.value;
+                ctx->has_temp = true;
+                scr = (screen_msg_t){ .label = "T", .val = ctx->temp, .unit = "C" };
+                osMessageQueuePut(ctx->screen_q, &scr, 0, 0);
+                maybe_log_sample(ctx);
+            }
+            break;
+
+        case APP_MSG_PRESS:
+            if (msg->sensor.ok) {
+                ctx->press = msg->sensor.value;
+                ctx->has_press = true;
+                scr = (screen_msg_t){ .label = "P", .val = ctx->press, .unit = "hPa" };
+                osMessageQueuePut(ctx->screen_q, &scr, 0, 0);
+                maybe_log_sample(ctx);
+            }
+            break;
+
+        case APP_MSG_HUM:
+            if (msg->sensor.ok) {
+                ctx->hum = msg->sensor.value;
+                ctx->has_hum = true;
+                scr = (screen_msg_t){ .label = "H", .val = ctx->hum, .unit = "%" };
+                osMessageQueuePut(ctx->screen_q, &scr, 0, 0);
+                maybe_log_sample(ctx);
+            }
+            break;
+
+        case APP_MSG_CLI_STATUS:
+            lcmd = (logger_msg_t){ .type = LOGGER_CMD_STATUS };
+            osMessageQueuePut(ctx->logger_q, &lcmd, 0, 0);
+            break;
+
+        case APP_MSG_LOG_STATUS: {
+            size_t ram_used = msg->log_status.ring_used;
+            size_t ram_free = msg->log_status.ring_capacity - ram_used;
+            uint32_t flash_used = msg->log_status.flash_records;
+            uint32_t flash_free = msg->log_status.flash_capacity - flash_used;
+
+            snprintf(out.text, sizeof(out.text),
+                     "T: %.2f C | P: %.2f hPa | H: %.2f %% | log: %s\r\n"
+                     "RAM buf: %u/%u used (%u free) | Flash: %lu/%lu used (%lu free)\r\n",
+                     (double)ctx->temp, (double)ctx->press, (double)ctx->hum,
+                     ctx->log_enabled ? "ON" : "OFF",
+                     (unsigned)ram_used, (unsigned)msg->log_status.ring_capacity, (unsigned)ram_free,
+                     (unsigned long)flash_used, (unsigned long)msg->log_status.flash_capacity, (unsigned long)flash_free);
+            osMessageQueuePut(ctx->cli_out_q, &out, 0, 0);
+            break;
+        }
+
+        case APP_MSG_CLI_LOG_SET:
+            if (msg->log_enable && ctx->flash_full) {
+                snprintf(out.text, sizeof(out.text), "Cannot enable logging: Flash full (run erase)\r\n");
+            } else {
+                ctx->log_enabled = msg->log_enable;
+                snprintf(out.text, sizeof(out.text), "Logging: %s\r\n", ctx->log_enabled ? "ON" : "OFF");
+            }
+            osMessageQueuePut(ctx->cli_out_q, &out, 0, 0);
+            break;
+
+        case APP_MSG_CLI_FLUSH:
+            lcmd = (logger_msg_t){ .type = LOGGER_CMD_FLUSH };
+            osMessageQueuePut(ctx->logger_q, &lcmd, 0, 0);
+            break;
+
+        case APP_MSG_CLI_ERASE:
+            lcmd = (logger_msg_t){ .type = LOGGER_CMD_ERASE };
+            osMessageQueuePut(ctx->logger_q, &lcmd, 0, 0);
+            break;
+
+        case APP_MSG_CLI_DUMP:
+            lcmd = (logger_msg_t){
+                .type = LOGGER_CMD_DUMP,
+                .max_records = msg->dump_count,
+            };
+            osMessageQueuePut(ctx->logger_q, &lcmd, 0, 0);
+            break;
+
+        case APP_MSG_LOG_FULL:
+            ctx->flash_full = true;
+            ctx->log_enabled = false;
+            snprintf(out.text, sizeof(out.text), "WARN: Flash full (%lu/%lu), logging stopped\r\n",
+                     (unsigned long)msg->log_status.flash_records,
+                     (unsigned long)msg->log_status.flash_capacity);
+            osMessageQueuePut(ctx->cli_out_q, &out, 0, 0);
+            break;
+
+        case APP_MSG_LOG_FLUSHED:
+            if (msg->log_status.ok) {
+                snprintf(out.text, sizeof(out.text), "Flushed %u records (%lu/%lu in Flash)\r\n",
+                         (unsigned)msg->log_status.flushed_count,
+                         (unsigned long)msg->log_status.flash_records,
+                         (unsigned long)msg->log_status.flash_capacity);
+            } else {
+                snprintf(out.text, sizeof(out.text), "ERR: Flash write failed\r\n");
+            }
+            osMessageQueuePut(ctx->cli_out_q, &out, 0, 0);
+            break;
+
+        case APP_MSG_LOG_ERASED:
+            if (msg->log_status.ok) {
+                ctx->flash_full = false;
+                snprintf(out.text, sizeof(out.text), "Flash log erased (0/%lu)\r\n",
+                         (unsigned long)msg->log_status.flash_capacity);
+            } else {
+                snprintf(out.text, sizeof(out.text), "ERR: Flash erase failed\r\n");
+            }
+            osMessageQueuePut(ctx->cli_out_q, &out, 0, 0);
+            break;
+    }
+}
+
+static void maybe_log_sample(app_ctx_t *ctx)
+{
+    if (!ctx->log_enabled || ctx->flash_full) {
+        return;
+    }
+
+    if (ctx->has_temp && ctx->has_press && ctx->has_hum) {
+        ctx->has_temp = false;
+        ctx->has_press = false;
+        ctx->has_hum = false;
+
+        logger_msg_t sample = {
+            .type = LOGGER_CMD_SAMPLE,
+            .temp_c = ctx->temp,
+            .press_hpa = ctx->press,
+            .hum_pct = ctx->hum,
+        };
+        osMessageQueuePut(ctx->logger_q, &sample, 0, 0);
+    }
+}

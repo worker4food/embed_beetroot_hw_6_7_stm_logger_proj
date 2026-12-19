@@ -1,0 +1,40 @@
+#pragma once
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+typedef enum {
+    APP_MSG_TEMP = 0,
+    APP_MSG_PRESS,
+    APP_MSG_HUM,
+    APP_MSG_CLI_STATUS,
+    APP_MSG_CLI_LOG_SET,
+    APP_MSG_CLI_FLUSH,
+    APP_MSG_CLI_ERASE,
+    APP_MSG_CLI_DUMP,
+    APP_MSG_LOG_FULL,
+    APP_MSG_LOG_FLUSHED,
+    APP_MSG_LOG_ERASED,
+    APP_MSG_LOG_STATUS,
+} app_msg_type_t;
+
+typedef struct {
+    app_msg_type_t type;
+    union {
+        struct {
+            float value;
+            bool ok;
+        } sensor;
+        bool log_enable;
+        uint32_t dump_count;
+        struct {
+            size_t flushed_count;
+            size_t ring_used;
+            size_t ring_capacity;
+            uint32_t flash_records;
+            uint32_t flash_capacity;
+            bool ok;
+        } log_status;
+    };
+} app_msg_t;
