@@ -51,14 +51,17 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     app/src/logger_task.c
     app/src/bme280.c
     app/src/ssd1306.c
+    app/src/ds1307.c
     app/src/flash_logger.c
-    app/src/FreeRTOS_CLI.c
+
+    app/third_party/FreeRTOS_CLI.c
 )
 
 # Add include paths
 target_include_directories(${CMAKE_PROJECT_NAME} PRIVATE
     # Add user defined include paths
     app/include
+    app/third_party
 )
 
 # Add project symbols (macros)

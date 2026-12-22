@@ -5,6 +5,7 @@
 #include "sensor_task.h"
 #include "screen_task.h"
 #include "logger_task.h"
+#include "ds1307.h"
 #include "cmsis_os.h"
 #include <stdbool.h>
 #include <stdio.h>
@@ -34,6 +35,12 @@ static void maybe_log_sample(app_ctx_t *ctx);
 
 void app_main(void *)
 {
+    if (!ds1307_init(I2C_BUS, RTC_I2C_ARRD, 15000)) {
+        const char *err = "ERR: DS1307 init failed\r\n";
+        HAL_UART_Transmit(UART_CONSOLE, (uint8_t *)err, strlen(err), HAL_MAX_DELAY);
+        osThreadExit();
+    }
+
     bme280_t bme;
     if (!bme280_init(&bme, I2C_BUS, BME_I2C_ADDR)) {
         const char *err = "ERR: BME280 init failed\r\n";

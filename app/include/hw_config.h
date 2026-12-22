@@ -10,3 +10,4 @@ extern UART_HandleTypeDef huart1;
 
 #define BME_I2C_ADDR 0x76
 #define OLED_I2C_ADDR 0x3C
+#define RTC_I2C_ARRD 0x68
