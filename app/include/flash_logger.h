@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ds1307_task.h"
 #include "stm32f4xx_hal.h"
 #include <stdbool.h>
 #include <stddef.h>
@@ -12,10 +13,11 @@
 
 #define LOG_RECORD_MAGIC        0x4C4F4731UL // "LOG1"
 #define LOG_RING_CAPACITY       64
+#define LOG_TIMESTAMP_NONE      0UL // RTC time was not available
 
 typedef struct __attribute__((packed, aligned(4))) {
     uint32_t magic;
-    uint32_t timestamp_ms;
+    uint32_t timestamp; // packed date and time, see log_timestamp_pack()
     int16_t  temp_c_x100;
     uint16_t hum_pct_x100;
     uint32_t press_pa;
@@ -46,8 +48,13 @@ typedef struct {
     bool flash_full;
 } flash_logger_t;
 
+// Bits: year-2000 [31:26], month [25:22], date [21:17], hour [16:12], min [11:6], sec [5:0].
+// Packed values sort chronologically. Years 2000..2063.
+uint32_t log_timestamp_pack(const ds1307_datetime_t *dt);
+bool log_timestamp_unpack(uint32_t timestamp, ds1307_datetime_t *dt); // false for LOG_TIMESTAMP_NONE
+
 void flash_logger_init(flash_logger_t *log);
-log_push_status_t flash_logger_push(flash_logger_t *log, float temp_c, float press_hpa, float hum_pct);
+log_push_status_t flash_logger_push(flash_logger_t *log, uint32_t timestamp, float temp_c, float press_hpa, float hum_pct);
 log_flush_status_t flash_logger_flush(flash_logger_t *log, size_t *flushed_out);
 bool flash_logger_erase(flash_logger_t *log);
 bool flash_logger_read(const flash_logger_t *log, uint32_t index, log_record_t *rec_out);

@@ -13,6 +13,7 @@ typedef enum {
 
 typedef struct {
     logger_cmd_type_t type;
+    uint32_t timestamp;
     float temp_c;
     float press_hpa;
     float hum_pct;

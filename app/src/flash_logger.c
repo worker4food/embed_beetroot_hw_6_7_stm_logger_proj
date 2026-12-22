@@ -1,11 +1,39 @@
 #include "flash_logger.h"
-#include "cmsis_os.h"
 #include <string.h>
 
 #define FLASH_ERASED_WORD 0xFFFFFFFFUL
 
 static bool write_record_to_flash(uint32_t addr, const log_record_t *rec);
 static bool is_slot_erased(uint32_t addr);
+
+uint32_t log_timestamp_pack(const ds1307_datetime_t *dt)
+{
+    if (dt == NULL || dt->year < 2000 || dt->year > 2063) {
+        return LOG_TIMESTAMP_NONE;
+    }
+
+    return ((uint32_t)(dt->year - 2000) << 26) |
+           ((uint32_t)dt->month << 22) |
+           ((uint32_t)dt->date << 17) |
+           ((uint32_t)dt->hour << 12) |
+           ((uint32_t)dt->min << 6) |
+           (uint32_t)dt->sec;
+}
+
+bool log_timestamp_unpack(uint32_t timestamp, ds1307_datetime_t *dt)
+{
+    if (dt == NULL || timestamp == LOG_TIMESTAMP_NONE) {
+        return false;
+    }
+
+    dt->year  = (uint16_t)(2000 + (timestamp >> 26));
+    dt->month = (timestamp >> 22) & 0x0F;
+    dt->date  = (timestamp >> 17) & 0x1F;
+    dt->hour  = (timestamp >> 12) & 0x1F;
+    dt->min   = (timestamp >> 6) & 0x3F;
+    dt->sec   = timestamp & 0x3F;
+    return true;
+}
 
 void flash_logger_init(flash_logger_t *log)
 {
@@ -35,7 +63,7 @@ void flash_logger_init(flash_logger_t *log)
     log->flash_full = ((addr + sizeof(log_record_t)) > FLASH_LOG_END_ADDR);
 }
 
-log_push_status_t flash_logger_push(flash_logger_t *log, float temp_c, float press_hpa, float hum_pct)
+log_push_status_t flash_logger_push(flash_logger_t *log, uint32_t timestamp, float temp_c, float press_hpa, float hum_pct)
 {
     if (log == NULL) {
         return LOG_PUSH_FLASH_FULL;
@@ -51,7 +79,7 @@ log_push_status_t flash_logger_push(flash_logger_t *log, float temp_c, float pre
 
     log_record_t *slot = &log->ring[log->head];
     slot->magic = LOG_RECORD_MAGIC;
-    slot->timestamp_ms = osKernelGetTickCount();
+    slot->timestamp = timestamp;
     slot->temp_c_x100 = (int16_t)(temp_c * 100.0f);
     slot->hum_pct_x100 = (uint16_t)(hum_pct * 100.0f);
     slot->press_pa = (uint32_t)(press_hpa * 100.0f);

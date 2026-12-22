@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ds1307_task.h"
 #include "flash_logger.h"
 #include <stdbool.h>
 #include <stddef.h>
@@ -9,6 +10,7 @@ typedef enum {
     APP_MSG_TEMP = 0,
     APP_MSG_PRESS,
     APP_MSG_HUM,
+    APP_MSG_DATETIME,
     APP_MSG_CLI_STATUS,
     APP_MSG_CLI_LOG_SET,
     APP_MSG_CLI_FLUSH,
@@ -29,6 +31,10 @@ typedef struct {
             float value;
             bool ok;
         } sensor;
+        struct {
+            ds1307_datetime_t value;
+            bool ok;
+        } datetime;
         bool log_enable;
         uint32_t dump_count;
         struct {

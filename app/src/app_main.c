@@ -5,7 +5,7 @@
 #include "sensor_task.h"
 #include "screen_task.h"
 #include "logger_task.h"
-#include "ds1307.h"
+#include "ds1307_task.h"
 #include "cmsis_os.h"
 #include <stdbool.h>
 #include <stdio.h>
@@ -21,9 +21,11 @@ typedef struct {
     float temp;
     float press;
     float hum;
+    ds1307_datetime_t datetime;
     bool has_temp;
     bool has_press;
     bool has_hum;
+    bool has_datetime;
     bool log_enabled;
     bool flash_full;
 } app_ctx_t;
@@ -32,12 +34,14 @@ static void init_sensor_tasks(sensor_task_cfg_t cfgs[3], const bme280_t *bme,
                               osMutexId_t i2c_mutex, osMessageQueueId_t inbox_q);
 static void process_msg(app_ctx_t *ctx, const app_msg_t *msg);
 static void maybe_log_sample(app_ctx_t *ctx);
+static void format_datetime(const ds1307_datetime_t *dt, char *buf, size_t buf_size);
+static void print_datetime(const app_ctx_t *ctx);
 static void print_dump_begin(osMessageQueueId_t cli_out_q, uint32_t start, uint32_t total);
 static void print_dump_record(osMessageQueueId_t cli_out_q, uint32_t index, const log_record_t *rec);
 
 void app_main(void *)
 {
-    if (!ds1307_init(I2C_BUS, RTC_I2C_ARRD, 15000)) {
+    if (!ds1307_init(I2C_BUS, RTC_I2C_ARRD, RTC_INIT_TIMEOUT_MS)) {
         const char *err = "ERR: DS1307 init failed\r\n";
         HAL_UART_Transmit(UART_CONSOLE, (uint8_t *)err, strlen(err), HAL_MAX_DELAY);
         osThreadExit();
@@ -59,8 +63,26 @@ void app_main(void *)
         .log_enabled = true,
     };
 
+    // Get the time before the tasks start, so that the first log record has it.
+    ctx.has_datetime = ds1307_read_datetime(I2C_BUS, RTC_I2C_ARRD, &ctx.datetime);
+
     sensor_task_cfg_t sensor_cfgs[3];
     init_sensor_tasks(sensor_cfgs, &bme, i2c_mutex, ctx.inbox_q);
+
+    ds1307_task_cfg_t rtc_cfg = {
+        .hi2c = I2C_BUS,
+        .i2c_addr = RTC_I2C_ARRD,
+        .i2c_mutex = i2c_mutex,
+        .out_queue = ctx.inbox_q,
+        .period_ms = 1000,
+    };
+
+    const osThreadAttr_t rtc_task_attr = {
+        .name = "rtc_task",
+        .stack_size = STACK_SIZE,
+        .priority = osPriorityNormal,
+    };
+    osThreadNew(ds1307_task, &rtc_cfg, &rtc_task_attr);
 
     cli_console_cfg_t cli_cfg = {
         .huart = UART_CONSOLE,
@@ -164,12 +186,24 @@ static void process_msg(app_ctx_t *ctx, const app_msg_t *msg)
             }
             break;
 
+        case APP_MSG_DATETIME:
+            ctx->has_datetime = msg->datetime.ok;
+            if (msg->datetime.ok) {
+                ctx->datetime = msg->datetime.value;
+            }
+            scr = (screen_msg_t){ .label = "Time" };
+            format_datetime(ctx->has_datetime ? &ctx->datetime : NULL, scr.text, sizeof(scr.text));
+            osMessageQueuePut(ctx->screen_q, &scr, 0, 0);
+            break;
+
         case APP_MSG_CLI_STATUS:
             lcmd = (logger_msg_t){ .type = LOGGER_CMD_STATUS };
             osMessageQueuePut(ctx->logger_q, &lcmd, 0, 0);
             break;
 
         case APP_MSG_LOG_STATUS: {
+            print_datetime(ctx);
+
             size_t ram_used = msg->log_status.ring_used;
             size_t ram_free = msg->log_status.ring_capacity - ram_used;
             uint32_t flash_used = msg->log_status.flash_records;
@@ -269,12 +303,33 @@ static void maybe_log_sample(app_ctx_t *ctx)
 
         logger_msg_t sample = {
             .type = LOGGER_CMD_SAMPLE,
+            .timestamp = ctx->has_datetime ? log_timestamp_pack(&ctx->datetime) : LOG_TIMESTAMP_NONE,
             .temp_c = ctx->temp,
             .press_hpa = ctx->press,
             .hum_pct = ctx->hum,
         };
         osMessageQueuePut(ctx->logger_q, &sample, 0, 0);
     }
+}
+
+static void format_datetime(const ds1307_datetime_t *dt, char *buf, size_t buf_size)
+{
+    if (dt != NULL) {
+        snprintf(buf, buf_size, "%04u-%02u-%02u %02u:%02u:%02u",
+                 dt->year, dt->month, dt->date, dt->hour, dt->min, dt->sec);
+    } else {
+        snprintf(buf, buf_size, "RTC READ FAILED");
+    }
+}
+
+static void print_datetime(const app_ctx_t *ctx)
+{
+    cli_tx_msg_t out;
+    char time_str[28];
+
+    format_datetime(ctx->has_datetime ? &ctx->datetime : NULL, time_str, sizeof(time_str));
+    snprintf(out.text, sizeof(out.text), "Time: %s\r\n", time_str);
+    osMessageQueuePut(ctx->cli_out_q, &out, 0, 0);
 }
 
 static void print_dump_begin(osMessageQueueId_t cli_out_q, uint32_t start, uint32_t total)
@@ -294,6 +349,12 @@ static void print_dump_record(osMessageQueueId_t cli_out_q, uint32_t index, cons
 {
     cli_tx_msg_t out;
 
+    ds1307_datetime_t dt;
+    char time_str[28] = "no time";
+    if (log_timestamp_unpack(rec->timestamp, &dt)) {
+        format_datetime(&dt, time_str, sizeof(time_str));
+    }
+
     int16_t t_whole = (int16_t)(rec->temp_c_x100 / 100);
     int16_t t_frac = (int16_t)(rec->temp_c_x100 % 100);
     if (t_frac < 0) {
@@ -306,8 +367,8 @@ static void print_dump_record(osMessageQueueId_t cli_out_q, uint32_t index, cons
     uint16_t h_frac = (uint16_t)(rec->hum_pct_x100 % 100U);
 
     // Records are numbered from 1 for display; index is 0-based.
-    snprintf(out.text, sizeof(out.text), "[%lu] t=%lu ms | T=%d.%02d C | P=%lu.%02lu hPa | H=%u.%02u %%\r\n",
-             (unsigned long)(index + 1), (unsigned long)rec->timestamp_ms,
+    snprintf(out.text, sizeof(out.text), "[%lu] %s | T=%d.%02d C | P=%lu.%02lu hPa | H=%u.%02u %%\r\n",
+             (unsigned long)(index + 1), time_str,
              (int)t_whole, (int)t_frac,
              (unsigned long)p_whole, (unsigned long)p_frac,
              (unsigned)h_whole, (unsigned)h_frac);

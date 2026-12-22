@@ -29,14 +29,14 @@ void logger_task(void *argument)
 
         switch (msg.type) {
             case LOGGER_CMD_SAMPLE: {
-                log_push_status_t st = flash_logger_push(&log, msg.temp_c, msg.press_hpa, msg.hum_pct);
+                log_push_status_t st = flash_logger_push(&log, msg.timestamp, msg.temp_c, msg.press_hpa, msg.hum_pct);
                 if (st == LOG_PUSH_RING_FULL) {
                     size_t flushed = 0;
                     log_flush_status_t fl_st = flash_logger_flush(&log, &flushed);
                     if (fl_st == LOG_FLUSH_FLASH_FULL) {
                         notify_app(cfg->outbox_q, APP_MSG_LOG_FULL, &log, flushed, true);
                     } else if (fl_st == LOG_FLUSH_OK) {
-                        flash_logger_push(&log, msg.temp_c, msg.press_hpa, msg.hum_pct);
+                        flash_logger_push(&log, msg.timestamp, msg.temp_c, msg.press_hpa, msg.hum_pct);
                     }
                 } else if (st == LOG_PUSH_FLASH_FULL) {
                     notify_app(cfg->outbox_q, APP_MSG_LOG_FULL, &log, 0, true);

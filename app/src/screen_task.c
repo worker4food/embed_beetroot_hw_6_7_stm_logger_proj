@@ -39,6 +39,7 @@ void screen_task(void *argument)
 
         msg.label[sizeof(msg.label) - 1] = '\0';
         msg.unit[sizeof(msg.unit) - 1] = '\0';
+        msg.text[sizeof(msg.text) - 1] = '\0';
 
         size_t idx = slot_count;
         for (size_t i = 0; i < slot_count; i++) {
@@ -56,8 +57,12 @@ void screen_task(void *argument)
             slot_count++;
         }
 
-        snprintf(slots[idx].line, sizeof(slots[idx].line), "%.15s: %.2f %.7s",
-                 msg.label, (double)msg.val, msg.unit);
+        if (msg.text[0] != '\0') {
+            snprintf(slots[idx].line, sizeof(slots[idx].line), "%s", msg.text);
+        } else {
+            snprintf(slots[idx].line, sizeof(slots[idx].line), "%.15s: %.2f %.7s",
+                     msg.label, (double)msg.val, msg.unit);
+        }
 
         render_slots(&oled, slots, slot_count);
 

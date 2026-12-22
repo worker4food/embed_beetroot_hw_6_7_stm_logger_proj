@@ -8,6 +8,7 @@ typedef struct {
     char label[16];
     float val;
     char unit[8];
+    char text[28]; // if not empty, shown as is instead of "label: val unit"
 } screen_msg_t;
 
 typedef struct {
