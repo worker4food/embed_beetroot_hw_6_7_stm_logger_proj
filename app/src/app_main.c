@@ -6,14 +6,15 @@
 #include "screen_task.h"
 #include "logger_task.h"
 #include "ds1307_task.h"
+#include "sleep.h"
 #include "cmsis_os.h"
 #include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
 
 #define STACK_SIZE 2048
+#define SLEEP_STACK_SIZE 512
 #define SCREEN_STACK_SIZE 4096 // holds the 1 KB OLED buffer and formats floats
-#define SAMPLE_PERIOD_MS 1000
 
 typedef struct {
     osMessageQueueId_t inbox_q;
@@ -138,22 +139,23 @@ void app_main(void *)
     osThreadNew(logger_task, &logger_cfg, &logger_task_attr);
 
     app_msg_t msg;
-    uint32_t next_sample = osKernelGetTickCount();
+    sample_round(&ctx);
+    sleep_start(ctx.inbox_q);
+
+    // Lowest priority: runs only when all other tasks are blocked.
+    const osThreadAttr_t sleep_task_attr = {
+        .name = "sleep_task",
+        .stack_size = SLEEP_STACK_SIZE,
+        .priority = osPriorityIdle,
+    };
+    osThreadNew(sleep_task, NULL, &sleep_task_attr);
+
     for (;;) {
-        // Handle inbox messages until the next sample is due. The signed difference survives tick wrap-around.
-        int32_t wait = (int32_t)(next_sample - osKernelGetTickCount());
-        if (wait > 0) {
-            if (osMessageQueueGet(ctx.inbox_q, &msg, NULL, (uint32_t)wait) == osOK) {
-                process_msg(&ctx, &msg);
-            }
-            continue;
+        if (osMessageQueueGet(ctx.inbox_q, &msg, NULL, osWaitForever) == osOK) {
+            process_msg(&ctx, &msg);
         }
-
-        sample_round(&ctx);
-
-        next_sample += SAMPLE_PERIOD_MS;
-        if ((int32_t)(next_sample - osKernelGetTickCount()) <= 0) {
-            next_sample = osKernelGetTickCount() + SAMPLE_PERIOD_MS; // fell behind: skip missed samples
+        if (sleep_take_wakeup()) {
+            sample_round(&ctx);
         }
     }
 }
@@ -164,6 +166,9 @@ static void process_msg(app_ctx_t *ctx, const app_msg_t *msg)
     logger_msg_t lcmd;
 
     switch (msg->type) {
+        case APP_MSG_WAKEUP:
+            break; // only wakes the main loop, see sleep_take_wakeup()
+
         case APP_MSG_CLI_STATUS:
             lcmd = (logger_msg_t){ .type = LOGGER_CMD_STATUS };
             osMessageQueuePut(ctx->logger_q, &lcmd, 0, 0);

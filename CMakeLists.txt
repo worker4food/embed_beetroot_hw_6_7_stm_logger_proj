@@ -53,6 +53,7 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     app/src/ssd1306.c
     app/src/ds1307_task.c
     app/src/flash_logger.c
+    app/src/sleep.c
 
     app/third_party/FreeRTOS_CLI.c
 )

@@ -6,7 +6,8 @@
 #include <stdint.h>
 
 typedef enum {
-    APP_MSG_CLI_STATUS = 0,
+    APP_MSG_WAKEUP = 0, // 1 s timer, no payload
+    APP_MSG_CLI_STATUS,
     APP_MSG_CLI_LOG_SET,
     APP_MSG_CLI_FLUSH,
     APP_MSG_CLI_ERASE,

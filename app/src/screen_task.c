@@ -64,6 +64,11 @@ void screen_task(void *argument)
                      msg.label, (double)msg.val, msg.unit);
         }
 
+        // A full redraw takes ~100 ms on I2C: do it once per batch of lines.
+        if (osMessageQueueGetCount(cfg->inbox_q) > 0) {
+            continue;
+        }
+
         render_slots(&oled, slots, slot_count);
 
         osMutexAcquire(cfg->i2c_mutex, osWaitForever);

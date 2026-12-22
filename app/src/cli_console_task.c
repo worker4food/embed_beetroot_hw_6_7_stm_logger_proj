@@ -10,6 +10,7 @@
 #define CLI_CMD_MAX_LEN   64
 #define CLI_OUT_MAX_LEN   256
 #define CLI_DUMP_DEFAULT  10
+#define CLI_RX_QUEUE_LEN  64
 
 #define CLI_TAG_STATUS    "@STATUS"
 #define CLI_TAG_LOG_ON    "@LOG_ON"
@@ -18,6 +19,12 @@
 #define CLI_TAG_ERASE     "@ERASE"
 #define CLI_TAG_DUMP      "@DUMP:"
 
+static UART_HandleTypeDef *rx_huart;
+static osMessageQueueId_t rx_q;      // received characters, ISR -> cli_console_task
+static osMessageQueueId_t rx_wake_q; // the queue cli_console_task sleeps on
+static uint8_t rx_ch;
+
+static bool start_rx(const cli_console_cfg_t *cfg);
 static BaseType_t cmd_status(char *write_buf, size_t write_buf_len, const char *);
 static BaseType_t cmd_log(char *write_buf, size_t write_buf_len, const char *cmd_str);
 static BaseType_t cmd_flush(char *write_buf, size_t write_buf_len, const char *);
@@ -80,10 +87,20 @@ void cli_console_task(void *argument)
     uint8_t idx = 0;
     uint8_t ch = 0;
 
+    if (!start_rx(cfg)) {
+        osThreadExit();
+        return;
+    }
+
     HAL_UART_Transmit(cfg->huart, (uint8_t *)"\r\n> ", 4, HAL_MAX_DELAY);
 
     for (;;) {
-        while (osMessageQueueGet(cfg->out_queue, &tx_msg, NULL, 0) == osOK) {
+        if (osMessageQueueGet(cfg->out_queue, &tx_msg, NULL, osWaitForever) != osOK) {
+            continue;
+        }
+
+        // Empty text: the ISR only signals that there are characters in rx_q.
+        if (tx_msg.text[0] != '\0') {
             HAL_UART_Transmit(cfg->huart, (uint8_t *)"\r\033[K", 4, HAL_MAX_DELAY);
             HAL_UART_Transmit(cfg->huart, (uint8_t *)tx_msg.text, (uint16_t)strlen(tx_msg.text), HAL_MAX_DELAY);
             HAL_UART_Transmit(cfg->huart, (uint8_t *)"> ", 2, HAL_MAX_DELAY);
@@ -92,7 +109,7 @@ void cli_console_task(void *argument)
             }
         }
 
-        if (HAL_UART_Receive(cfg->huart, &ch, 1, 10) == HAL_OK) {
+        while (osMessageQueueGet(rx_q, &ch, NULL, 0) == osOK) {
             if (ch == '\r' || ch == '\n') {
                 HAL_UART_Transmit(cfg->huart, (uint8_t *)"\r\n", 2, HAL_MAX_DELAY);
                 if (idx > 0) {
@@ -115,9 +132,48 @@ void cli_console_task(void *argument)
                 cmd_buf[idx++] = (char)ch;
                 HAL_UART_Transmit(cfg->huart, &ch, 1, HAL_MAX_DELAY);
             }
-        } else {
-            osDelay(1);
         }
+    }
+}
+
+static bool start_rx(const cli_console_cfg_t *cfg)
+{
+    rx_huart = cfg->huart;
+    rx_wake_q = cfg->out_queue;
+    rx_q = osMessageQueueNew(CLI_RX_QUEUE_LEN, sizeof(uint8_t), NULL);
+    if (rx_q == NULL) {
+        return false;
+    }
+
+    __HAL_UART_CLEAR_OREFLAG(rx_huart); // characters received before this point
+    return HAL_UART_Receive_IT(rx_huart, &rx_ch, 1) == HAL_OK;
+}
+
+void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
+{
+    static const cli_tx_msg_t wake_msg = {0};
+
+    if (huart != rx_huart) {
+        return;
+    }
+
+    // One wake-up is enough until the task has emptied rx_q. If rx_wake_q is full,
+    // the task is awake anyway and reads rx_q after the next message.
+    bool was_empty = (osMessageQueueGetCount(rx_q) == 0);
+    osMessageQueuePut(rx_q, &rx_ch, 0, 0);
+    if (was_empty) {
+        osMessageQueuePut(rx_wake_q, &wake_msg, 0, 0);
+    }
+
+    HAL_UART_Receive_IT(huart, &rx_ch, 1);
+}
+
+// The HAL stops reception on overrun (e.g. while Flash erase stalls the CPU): start it again.
+void HAL_UART_ErrorCallback(UART_HandleTypeDef *huart)
+{
+    if (huart == rx_huart) {
+        __HAL_UART_CLEAR_OREFLAG(huart);
+        HAL_UART_Receive_IT(huart, &rx_ch, 1);
     }
 }
 
