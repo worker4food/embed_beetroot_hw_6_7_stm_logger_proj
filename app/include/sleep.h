@@ -9,6 +9,9 @@ void sleep_start(osMessageQueueId_t inbox_q);
 // True once per wake-up period. APP_MSG_WAKEUP can get lost when inbox_q is full, this flag can not.
 bool sleep_take_wakeup(void);
 
+// Turns the LED indication (on while awake, off during sleep) on or off.
+void sleep_led_enable(bool enable);
+
 // Puts the MCU to sleep until the next interrupt, again and again. Create it with osPriorityIdle,
 // below all other tasks, so that it runs only when they are all blocked.
 //

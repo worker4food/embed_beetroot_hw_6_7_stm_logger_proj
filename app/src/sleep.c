@@ -8,6 +8,9 @@
 
 static osMessageQueueId_t wakeup_q;
 static volatile bool wakeup_due;
+static volatile bool led_enabled = SLEEP_LED_ENABLED;
+
+static void led_set(bool on);
 
 void sleep_start(osMessageQueueId_t inbox_q)
 {
@@ -31,6 +34,12 @@ bool sleep_take_wakeup(void)
     return true;
 }
 
+void sleep_led_enable(bool enable)
+{
+    led_enabled = enable;
+    led_set(true); // the MCU is awake now
+}
+
 void HAL_TIM_OC_DelayElapsedCallback(TIM_HandleTypeDef *htim)
 {
     if (htim == WAKEUP_TIMER) {
@@ -50,11 +59,18 @@ void sleep_task(void *)
         HAL_SuspendTick();                         // HAL tick (TIM1)
         SysTick->CTRL &= ~SysTick_CTRL_ENABLE_Msk; // FreeRTOS tick, the HAL has no function for it
 
+        led_set(false);
         HAL_PWR_EnterSLEEPMode(PWR_MAINREGULATOR_ON, PWR_SLEEPENTRY_WFI);
+        led_set(true);
 
         SysTick->CTRL |= SysTick_CTRL_ENABLE_Msk;
         HAL_ResumeTick();
         __enable_irq();
         __ISB(); // let the pending handler run before interrupts are masked again
     }
+}
+
+static void led_set(bool on)
+{
+    HAL_GPIO_WritePin(SLEEP_LED_PORT, SLEEP_LED_PIN, (on && led_enabled) ? SLEEP_LED_ON : SLEEP_LED_OFF);
 }

@@ -15,6 +15,8 @@
 #define CLI_TAG_STATUS    "@STATUS"
 #define CLI_TAG_LOG_ON    "@LOG_ON"
 #define CLI_TAG_LOG_OFF   "@LOG_OFF"
+#define CLI_TAG_LED_ON    "@LED_ON"
+#define CLI_TAG_LED_OFF   "@LED_OFF"
 #define CLI_TAG_FLUSH     "@FLUSH"
 #define CLI_TAG_ERASE     "@ERASE"
 #define CLI_TAG_DUMP      "@DUMP:"
@@ -27,6 +29,7 @@ static uint8_t rx_ch;
 static bool start_rx(const cli_console_cfg_t *cfg);
 static BaseType_t cmd_status(char *write_buf, size_t write_buf_len, const char *);
 static BaseType_t cmd_log(char *write_buf, size_t write_buf_len, const char *cmd_str);
+static BaseType_t cmd_led(char *write_buf, size_t write_buf_len, const char *cmd_str);
 static BaseType_t cmd_flush(char *write_buf, size_t write_buf_len, const char *);
 static BaseType_t cmd_erase(char *write_buf, size_t write_buf_len, const char *);
 static BaseType_t cmd_dump(char *write_buf, size_t write_buf_len, const char *cmd_str);
@@ -54,6 +57,13 @@ void cli_console_task(void *argument)
         1
     };
 
+    const CLI_Command_Definition_t cli_cmd_led = {
+        "led",
+        "led <on|off>: Enable or disable the sleep LED (on = MCU awake)\r\n",
+        cmd_led,
+        1
+    };
+
     const CLI_Command_Definition_t cli_cmd_flush = {
         "flush",
         "flush: Flush RAM log buffer to Flash\r\n",
@@ -77,6 +87,7 @@ void cli_console_task(void *argument)
 
     FreeRTOS_CLIRegisterCommand(&cli_cmd_status);
     FreeRTOS_CLIRegisterCommand(&cli_cmd_log);
+    FreeRTOS_CLIRegisterCommand(&cli_cmd_led);
     FreeRTOS_CLIRegisterCommand(&cli_cmd_flush);
     FreeRTOS_CLIRegisterCommand(&cli_cmd_erase);
     FreeRTOS_CLIRegisterCommand(&cli_cmd_dump);
@@ -190,6 +201,12 @@ static bool try_dispatch_cmd(osMessageQueueId_t cmd_queue, const char *out_buf)
     } else if (strcmp(out_buf, CLI_TAG_LOG_OFF) == 0) {
         msg.type = APP_MSG_CLI_LOG_SET;
         msg.log_enable = false;
+    } else if (strcmp(out_buf, CLI_TAG_LED_ON) == 0) {
+        msg.type = APP_MSG_CLI_LED_SET;
+        msg.led_enable = true;
+    } else if (strcmp(out_buf, CLI_TAG_LED_OFF) == 0) {
+        msg.type = APP_MSG_CLI_LED_SET;
+        msg.led_enable = false;
     } else if (strcmp(out_buf, CLI_TAG_FLUSH) == 0) {
         msg.type = APP_MSG_CLI_FLUSH;
     } else if (strcmp(out_buf, CLI_TAG_ERASE) == 0) {
@@ -226,6 +243,22 @@ static BaseType_t cmd_log(char *write_buf, size_t write_buf_len, const char *cmd
         }
     } else {
         snprintf(write_buf, write_buf_len, "Usage: log on|off\r\n");
+    }
+
+    return pdFALSE;
+}
+
+static BaseType_t cmd_led(char *write_buf, size_t write_buf_len, const char *cmd_str)
+{
+    BaseType_t param_len = 0;
+    const char *param = FreeRTOS_CLIGetParameter(cmd_str, 1, &param_len);
+
+    if (param != NULL && param_len == 2 && strncmp(param, "on", 2) == 0) {
+        snprintf(write_buf, write_buf_len, CLI_TAG_LED_ON);
+    } else if (param != NULL && param_len == 3 && strncmp(param, "off", 3) == 0) {
+        snprintf(write_buf, write_buf_len, CLI_TAG_LED_OFF);
+    } else {
+        snprintf(write_buf, write_buf_len, "Usage: led on|off\r\n");
     }
 
     return pdFALSE;

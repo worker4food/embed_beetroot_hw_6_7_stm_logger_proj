@@ -44,6 +44,8 @@ static void print_dump_record(osMessageQueueId_t cli_q, uint32_t index, const lo
 
 void app_main(void *)
 {
+    sleep_led_enable(SLEEP_LED_ENABLED); // CubeMX starts with the LED on
+
     if (!ds1307_init(I2C_BUS, RTC_I2C_ARRD, RTC_INIT_TIMEOUT_MS)) {
         const char *err = "ERR: DS1307 init failed\r\n";
         HAL_UART_Transmit(UART_CONSOLE, (uint8_t *)err, strlen(err), HAL_MAX_DELAY);
@@ -200,6 +202,12 @@ static void process_msg(app_ctx_t *ctx, const app_msg_t *msg)
                 ctx->log_enabled = msg->log_enable;
                 snprintf(out.text, sizeof(out.text), "Logging: %s\r\n", ctx->log_enabled ? "ON" : "OFF");
             }
+            osMessageQueuePut(ctx->cli_q, &out, 0, 0);
+            break;
+
+        case APP_MSG_CLI_LED_SET:
+            sleep_led_enable(msg->led_enable);
+            snprintf(out.text, sizeof(out.text), "Sleep LED: %s\r\n", msg->led_enable ? "ON" : "OFF");
             osMessageQueuePut(ctx->cli_q, &out, 0, 0);
             break;
 

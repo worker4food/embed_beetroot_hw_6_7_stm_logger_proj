@@ -9,6 +9,7 @@ typedef enum {
     APP_MSG_WAKEUP = 0, // 1 s timer, no payload
     APP_MSG_CLI_STATUS,
     APP_MSG_CLI_LOG_SET,
+    APP_MSG_CLI_LED_SET,
     APP_MSG_CLI_FLUSH,
     APP_MSG_CLI_ERASE,
     APP_MSG_CLI_DUMP,
@@ -24,6 +25,7 @@ typedef struct {
     app_msg_type_t type;
     union {
         bool log_enable;
+        bool led_enable;
         uint32_t dump_count;
         struct {
             size_t flushed_count;
