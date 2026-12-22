@@ -1,7 +1,7 @@
 #include "app_main.h"
 #include "app_msg.h"
 #include "hw_config.h"
-#include "cli_console.h"
+#include "cli_console_task.h"
 #include "sensor_task.h"
 #include "screen_task.h"
 #include "logger_task.h"
@@ -32,6 +32,8 @@ static void init_sensor_tasks(sensor_task_cfg_t cfgs[3], const bme280_t *bme,
                               osMutexId_t i2c_mutex, osMessageQueueId_t inbox_q);
 static void process_msg(app_ctx_t *ctx, const app_msg_t *msg);
 static void maybe_log_sample(app_ctx_t *ctx);
+static void print_dump_begin(osMessageQueueId_t cli_out_q, uint32_t start, uint32_t total);
+static void print_dump_record(osMessageQueueId_t cli_out_q, uint32_t index, const log_record_t *rec);
 
 void app_main(void *)
 {
@@ -90,7 +92,6 @@ void app_main(void *)
     logger_task_cfg_t logger_cfg = {
         .inbox_q = ctx.logger_q,
         .outbox_q = ctx.inbox_q,
-        .cli_out_q = ctx.cli_out_q,
     };
 
     const osThreadAttr_t logger_task_attr = {
@@ -244,6 +245,14 @@ static void process_msg(app_ctx_t *ctx, const app_msg_t *msg)
             }
             osMessageQueuePut(ctx->cli_out_q, &out, 0, 0);
             break;
+
+        case APP_MSG_LOG_DUMP_BEGIN:
+            print_dump_begin(ctx->cli_out_q, msg->dump_begin.start, msg->dump_begin.total);
+            break;
+
+        case APP_MSG_LOG_DUMP_RECORD:
+            print_dump_record(ctx->cli_out_q, msg->dump_record.index, &msg->dump_record.rec);
+            break;
     }
 }
 
@@ -266,4 +275,41 @@ static void maybe_log_sample(app_ctx_t *ctx)
         };
         osMessageQueuePut(ctx->logger_q, &sample, 0, 0);
     }
+}
+
+static void print_dump_begin(osMessageQueueId_t cli_out_q, uint32_t start, uint32_t total)
+{
+    cli_tx_msg_t out;
+
+    if (total == 0) {
+        snprintf(out.text, sizeof(out.text), "Flash log empty (0 records)\r\n");
+    } else {
+        snprintf(out.text, sizeof(out.text), "Dumping %lu records (%lu..%lu of %lu):\r\n",
+                 (unsigned long)(total - start), (unsigned long)(start + 1), (unsigned long)total, (unsigned long)total);
+    }
+    osMessageQueuePut(cli_out_q, &out, 0, osWaitForever);
+}
+
+static void print_dump_record(osMessageQueueId_t cli_out_q, uint32_t index, const log_record_t *rec)
+{
+    cli_tx_msg_t out;
+
+    int16_t t_whole = (int16_t)(rec->temp_c_x100 / 100);
+    int16_t t_frac = (int16_t)(rec->temp_c_x100 % 100);
+    if (t_frac < 0) {
+        t_frac = (int16_t)(-t_frac);
+    }
+
+    uint32_t p_whole = rec->press_pa / 100U;
+    uint32_t p_frac = rec->press_pa % 100U;
+    uint16_t h_whole = (uint16_t)(rec->hum_pct_x100 / 100U);
+    uint16_t h_frac = (uint16_t)(rec->hum_pct_x100 % 100U);
+
+    // Records are numbered from 1 for display; index is 0-based.
+    snprintf(out.text, sizeof(out.text), "[%lu] t=%lu ms | T=%d.%02d C | P=%lu.%02lu hPa | H=%u.%02u %%\r\n",
+             (unsigned long)(index + 1), (unsigned long)rec->timestamp_ms,
+             (int)t_whole, (int)t_frac,
+             (unsigned long)p_whole, (unsigned long)p_frac,
+             (unsigned)h_whole, (unsigned)h_frac);
+    osMessageQueuePut(cli_out_q, &out, 0, osWaitForever);
 }

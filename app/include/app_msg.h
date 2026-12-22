@@ -1,5 +1,6 @@
 #pragma once
 
+#include "flash_logger.h"
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -17,6 +18,8 @@ typedef enum {
     APP_MSG_LOG_FLUSHED,
     APP_MSG_LOG_ERASED,
     APP_MSG_LOG_STATUS,
+    APP_MSG_LOG_DUMP_BEGIN,
+    APP_MSG_LOG_DUMP_RECORD,
 } app_msg_type_t;
 
 typedef struct {
@@ -36,5 +39,13 @@ typedef struct {
             uint32_t flash_capacity;
             bool ok;
         } log_status;
+        struct {
+            uint32_t start;
+            uint32_t total; // 0 if the log is empty
+        } dump_begin;
+        struct {
+            uint32_t index;
+            log_record_t rec;
+        } dump_record;
     };
 } app_msg_t;

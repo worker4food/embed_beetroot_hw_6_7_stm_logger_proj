@@ -1,17 +1,15 @@
 #include "logger_task.h"
 #include "app_msg.h"
-#include "cli_console.h"
 #include "flash_logger.h"
-#include <stdio.h>
 
 static void notify_app(osMessageQueueId_t outbox_q, app_msg_type_t type,
                        const flash_logger_t *log, size_t flushed, bool ok);
-static void dump_records(const flash_logger_t *log, osMessageQueueId_t cli_out_q, uint32_t max_records);
+static void dump_records(const flash_logger_t *log, osMessageQueueId_t outbox_q, uint32_t max_records);
 
 void logger_task(void *argument)
 {
     const logger_task_cfg_t *cfg = (const logger_task_cfg_t *)argument;
-    if (cfg == NULL || cfg->inbox_q == NULL || cfg->outbox_q == NULL || cfg->cli_out_q == NULL) {
+    if (cfg == NULL || cfg->inbox_q == NULL || cfg->outbox_q == NULL) {
         osThreadExit();
     }
 
@@ -68,7 +66,7 @@ void logger_task(void *argument)
                 break;
 
             case LOGGER_CMD_DUMP:
-                dump_records(&log, cfg->cli_out_q, msg.max_records);
+                dump_records(&log, cfg->outbox_q, msg.max_records);
                 break;
         }
     }
@@ -91,48 +89,26 @@ static void notify_app(osMessageQueueId_t outbox_q, app_msg_type_t type,
     osMessageQueuePut(outbox_q, &resp, 0, 0);
 }
 
-static void dump_records(const flash_logger_t *log, osMessageQueueId_t cli_out_q, uint32_t max_records)
+static void dump_records(const flash_logger_t *log, osMessageQueueId_t outbox_q, uint32_t max_records)
 {
-    cli_tx_msg_t out;
     uint32_t total = flash_logger_flash_count(log);
-
-    if (total == 0) {
-        snprintf(out.text, sizeof(out.text), "Flash log empty (0 records)\r\n");
-        osMessageQueuePut(cli_out_q, &out, 0, osWaitForever);
-        return;
-    }
-
     uint32_t start = 0;
     if (max_records > 0 && max_records < total) {
         start = total - max_records;
     }
 
-    snprintf(out.text, sizeof(out.text), "Dumping records %lu..%lu of %lu:\r\n",
-             (unsigned long)start, (unsigned long)(total - 1), (unsigned long)total);
-    osMessageQueuePut(cli_out_q, &out, 0, osWaitForever);
+    // Block when the queue is full so that no record is lost.
+    app_msg_t resp = {
+        .type = APP_MSG_LOG_DUMP_BEGIN,
+        .dump_begin = { .start = start, .total = total },
+    };
+    osMessageQueuePut(outbox_q, &resp, 0, osWaitForever);
 
-    log_record_t rec;
+    resp.type = APP_MSG_LOG_DUMP_RECORD;
     for (uint32_t i = start; i < total; i++) {
-        if (!flash_logger_read(log, i, &rec)) {
-            continue;
+        resp.dump_record.index = i;
+        if (flash_logger_read(log, i, &resp.dump_record.rec)) {
+            osMessageQueuePut(outbox_q, &resp, 0, osWaitForever);
         }
-
-        int16_t t_whole = (int16_t)(rec.temp_c_x100 / 100);
-        int16_t t_frac = (int16_t)(rec.temp_c_x100 % 100);
-        if (t_frac < 0) {
-            t_frac = (int16_t)(-t_frac);
-        }
-
-        uint32_t p_whole = rec.press_pa / 100U;
-        uint32_t p_frac = rec.press_pa % 100U;
-        uint16_t h_whole = (uint16_t)(rec.hum_pct_x100 / 100U);
-        uint16_t h_frac = (uint16_t)(rec.hum_pct_x100 % 100U);
-
-        snprintf(out.text, sizeof(out.text), "[%lu] t=%lu ms | T=%d.%02d C | P=%lu.%02lu hPa | H=%u.%02u %%\r\n",
-                 (unsigned long)i, (unsigned long)rec.timestamp_ms,
-                 (int)t_whole, (int)t_frac,
-                 (unsigned long)p_whole, (unsigned long)p_frac,
-                 (unsigned)h_whole, (unsigned)h_frac);
-        osMessageQueuePut(cli_out_q, &out, 0, osWaitForever);
     }
 }

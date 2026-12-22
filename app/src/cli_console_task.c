@@ -1,4 +1,4 @@
-#include "cli_console.h"
+#include "cli_console_task.h"
 #include "app_msg.h"
 #include "FreeRTOS.h"
 #include "FreeRTOS_CLI.h"

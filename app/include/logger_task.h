@@ -22,7 +22,6 @@ typedef struct {
 typedef struct {
     osMessageQueueId_t inbox_q;
     osMessageQueueId_t outbox_q;
-    osMessageQueueId_t cli_out_q;
 } logger_task_cfg_t;
 
 void logger_task(void *argument);

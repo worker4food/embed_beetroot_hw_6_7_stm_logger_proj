@@ -45,7 +45,7 @@ target_link_directories(${CMAKE_PROJECT_NAME} PRIVATE
 target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     # Add user sources here
     app/src/app_main.c
-    app/src/cli_console.c
+    app/src/cli_console_task.c
     app/src/sensor_task.c
     app/src/screen_task.c
     app/src/logger_task.c
