@@ -1,50 +1,29 @@
 #include "sensor_task.h"
-#include "app_msg.h"
 
 void sensor_task(void *argument)
 {
     const sensor_task_cfg_t *cfg = (const sensor_task_cfg_t *)argument;
-    if (cfg == NULL || cfg->bme == NULL || cfg->out_queue == NULL || cfg->period_ms == 0) {
+    if (cfg == NULL || cfg->bme == NULL || cfg->i2c_mutex == NULL ||
+        cfg->req_q == NULL || cfg->reply_q == NULL) {
         osThreadExit();
         return;
     }
 
-    app_msg_t out = {0};
-
-    switch (cfg->type) {
-        case SENSOR_TYPE_TEMP:  out.type = APP_MSG_TEMP;  break;
-        case SENSOR_TYPE_PRESS: out.type = APP_MSG_PRESS; break;
-        case SENSOR_TYPE_HUM:   out.type = APP_MSG_HUM;   break;
-        default:
-            osThreadExit();
-            return;
-    }
+    uint8_t req;
 
     for (;;) {
-        if (cfg->i2c_mutex != NULL) {
-            osMutexAcquire(cfg->i2c_mutex, osWaitForever);
+        if (osMessageQueueGet(cfg->req_q, &req, NULL, osWaitForever) != osOK) {
+            continue;
         }
 
-        switch (cfg->type) {
-            case SENSOR_TYPE_TEMP:
-                out.sensor.ok = bme280_read_temp(cfg->bme, &out.sensor.value);
-                break;
-            case SENSOR_TYPE_PRESS:
-                out.sensor.ok = bme280_read_press(cfg->bme, &out.sensor.value);
-                break;
-            case SENSOR_TYPE_HUM:
-                out.sensor.ok = bme280_read_hum(cfg->bme, &out.sensor.value);
-                break;
-            default:
-                out.sensor.ok = false;
-                break;
-        }
+        sensor_resp_t resp = {0};
 
-        if (cfg->i2c_mutex != NULL) {
-            osMutexRelease(cfg->i2c_mutex);
-        }
+        osMutexAcquire(cfg->i2c_mutex, osWaitForever);
+        resp.ok = bme280_read_temp(cfg->bme, &resp.temp_c) &&
+                  bme280_read_press(cfg->bme, &resp.press_hpa) &&
+                  bme280_read_hum(cfg->bme, &resp.hum_pct);
+        osMutexRelease(cfg->i2c_mutex);
 
-        osMessageQueuePut(cfg->out_queue, &out, 0, 0);
-        osDelay(cfg->period_ms);
+        osMessageQueuePut(cfg->reply_q, &resp, 0, osWaitForever);
     }
 }

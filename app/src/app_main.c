@@ -12,32 +12,34 @@
 #include <string.h>
 
 #define STACK_SIZE 2048
+#define SCREEN_STACK_SIZE 4096 // holds the 1 KB OLED buffer and formats floats
+#define SAMPLE_PERIOD_MS 1000
 
 typedef struct {
     osMessageQueueId_t inbox_q;
-    osMessageQueueId_t cli_out_q;
+    osMessageQueueId_t cli_q;
     osMessageQueueId_t screen_q;
     osMessageQueueId_t logger_q;
+    osMessageQueueId_t sensor_req_q;
+    osMessageQueueId_t sensor_reply_q;
+    osMessageQueueId_t rtc_req_q;
+    osMessageQueueId_t rtc_reply_q;
     float temp;
     float press;
     float hum;
     ds1307_datetime_t datetime;
-    bool has_temp;
-    bool has_press;
-    bool has_hum;
     bool has_datetime;
     bool log_enabled;
     bool flash_full;
 } app_ctx_t;
 
-static void init_sensor_tasks(sensor_task_cfg_t cfgs[3], const bme280_t *bme,
-                              osMutexId_t i2c_mutex, osMessageQueueId_t inbox_q);
 static void process_msg(app_ctx_t *ctx, const app_msg_t *msg);
-static void maybe_log_sample(app_ctx_t *ctx);
+static void sample_round(app_ctx_t *ctx);
+static void show_value(const app_ctx_t *ctx, const char *label, float val, const char *unit);
 static void format_datetime(const ds1307_datetime_t *dt, char *buf, size_t buf_size);
 static void print_datetime(const app_ctx_t *ctx);
-static void print_dump_begin(osMessageQueueId_t cli_out_q, uint32_t start, uint32_t total);
-static void print_dump_record(osMessageQueueId_t cli_out_q, uint32_t index, const log_record_t *rec);
+static void print_dump_begin(osMessageQueueId_t cli_q, uint32_t start, uint32_t total);
+static void print_dump_record(osMessageQueueId_t cli_q, uint32_t index, const log_record_t *rec);
 
 void app_main(void *)
 {
@@ -57,28 +59,40 @@ void app_main(void *)
     osMutexId_t i2c_mutex = osMutexNew(NULL);
     app_ctx_t ctx = {
         .inbox_q = osMessageQueueNew(16, sizeof(app_msg_t), NULL),
-        .cli_out_q = osMessageQueueNew(8, sizeof(cli_tx_msg_t), NULL),
+        .cli_q = osMessageQueueNew(8, sizeof(cli_tx_msg_t), NULL),
         .screen_q = osMessageQueueNew(8, sizeof(screen_msg_t), NULL),
         .logger_q = osMessageQueueNew(8, sizeof(logger_msg_t), NULL),
+        .sensor_req_q = osMessageQueueNew(1, sizeof(uint8_t), NULL),
+        .sensor_reply_q = osMessageQueueNew(1, sizeof(sensor_resp_t), NULL),
+        .rtc_req_q = osMessageQueueNew(1, sizeof(uint8_t), NULL),
+        .rtc_reply_q = osMessageQueueNew(1, sizeof(ds1307_resp_t), NULL),
         .log_enabled = true,
     };
 
-    // Get the time before the tasks start, so that the first log record has it.
-    ctx.has_datetime = ds1307_read_datetime(I2C_BUS, RTC_I2C_ARRD, &ctx.datetime);
+    sensor_task_cfg_t sensor_cfg = {
+        .bme = &bme,
+        .i2c_mutex = i2c_mutex,
+        .req_q = ctx.sensor_req_q,
+        .reply_q = ctx.sensor_reply_q,
+    };
 
-    sensor_task_cfg_t sensor_cfgs[3];
-    init_sensor_tasks(sensor_cfgs, &bme, i2c_mutex, ctx.inbox_q);
+    const osThreadAttr_t sensor_task_attr = {
+        .name = "sensor_task",
+        .stack_size = STACK_SIZE,
+        .priority = osPriorityNormal,
+    };
+    osThreadNew(sensor_task, &sensor_cfg, &sensor_task_attr);
 
     ds1307_task_cfg_t rtc_cfg = {
         .hi2c = I2C_BUS,
         .i2c_addr = RTC_I2C_ARRD,
         .i2c_mutex = i2c_mutex,
-        .out_queue = ctx.inbox_q,
-        .period_ms = 1000,
+        .req_q = ctx.rtc_req_q,
+        .reply_q = ctx.rtc_reply_q,
     };
 
     const osThreadAttr_t rtc_task_attr = {
-        .name = "rtc_task",
+        .name = "ds1307_task",
         .stack_size = STACK_SIZE,
         .priority = osPriorityNormal,
     };
@@ -87,7 +101,7 @@ void app_main(void *)
     cli_console_cfg_t cli_cfg = {
         .huart = UART_CONSOLE,
         .cmd_queue = ctx.inbox_q,
-        .out_queue = ctx.cli_out_q,
+        .out_queue = ctx.cli_q,
     };
 
     const osThreadAttr_t cli_task_attr = {
@@ -106,7 +120,7 @@ void app_main(void *)
 
     const osThreadAttr_t screen_task_attr = {
         .name = "screen_task",
-        .stack_size = STACK_SIZE,
+        .stack_size = SCREEN_STACK_SIZE,
         .priority = osPriorityNormal,
     };
     osThreadNew(screen_task, &screen_cfg, &screen_task_attr);
@@ -124,78 +138,32 @@ void app_main(void *)
     osThreadNew(logger_task, &logger_cfg, &logger_task_attr);
 
     app_msg_t msg;
+    uint32_t next_sample = osKernelGetTickCount();
     for (;;) {
-        if (osMessageQueueGet(ctx.inbox_q, &msg, NULL, osWaitForever) == osOK) {
-            process_msg(&ctx, &msg);
+        // Handle inbox messages until the next sample is due. The signed difference survives tick wrap-around.
+        int32_t wait = (int32_t)(next_sample - osKernelGetTickCount());
+        if (wait > 0) {
+            if (osMessageQueueGet(ctx.inbox_q, &msg, NULL, (uint32_t)wait) == osOK) {
+                process_msg(&ctx, &msg);
+            }
+            continue;
         }
-    }
-}
 
-static void init_sensor_tasks(sensor_task_cfg_t cfgs[3], const bme280_t *bme,
-                              osMutexId_t i2c_mutex, osMessageQueueId_t inbox_q)
-{
-    cfgs[0] = (sensor_task_cfg_t){ .bme = bme, .type = SENSOR_TYPE_TEMP,  .i2c_mutex = i2c_mutex, .out_queue = inbox_q, .period_ms = 1000 };
-    cfgs[1] = (sensor_task_cfg_t){ .bme = bme, .type = SENSOR_TYPE_PRESS, .i2c_mutex = i2c_mutex, .out_queue = inbox_q, .period_ms = 1000 };
-    cfgs[2] = (sensor_task_cfg_t){ .bme = bme, .type = SENSOR_TYPE_HUM,   .i2c_mutex = i2c_mutex, .out_queue = inbox_q, .period_ms = 1000 };
+        sample_round(&ctx);
 
-    const osThreadAttr_t attrs[3] = {
-        { .name = "temp_task",  .stack_size = STACK_SIZE, .priority = osPriorityNormal },
-        { .name = "press_task", .stack_size = STACK_SIZE, .priority = osPriorityNormal },
-        { .name = "hum_task",   .stack_size = STACK_SIZE, .priority = osPriorityNormal },
-    };
-
-    for (int i = 0; i < 3; i++) {
-        osThreadNew(sensor_task, &cfgs[i], &attrs[i]);
+        next_sample += SAMPLE_PERIOD_MS;
+        if ((int32_t)(next_sample - osKernelGetTickCount()) <= 0) {
+            next_sample = osKernelGetTickCount() + SAMPLE_PERIOD_MS; // fell behind: skip missed samples
+        }
     }
 }
 
 static void process_msg(app_ctx_t *ctx, const app_msg_t *msg)
 {
     cli_tx_msg_t out;
-    screen_msg_t scr;
     logger_msg_t lcmd;
 
     switch (msg->type) {
-        case APP_MSG_TEMP:
-            if (msg->sensor.ok) {
-                ctx->temp = msg->sensor.value;
-                ctx->has_temp = true;
-                scr = (screen_msg_t){ .label = "T", .val = ctx->temp, .unit = "C" };
-                osMessageQueuePut(ctx->screen_q, &scr, 0, 0);
-                maybe_log_sample(ctx);
-            }
-            break;
-
-        case APP_MSG_PRESS:
-            if (msg->sensor.ok) {
-                ctx->press = msg->sensor.value;
-                ctx->has_press = true;
-                scr = (screen_msg_t){ .label = "P", .val = ctx->press, .unit = "hPa" };
-                osMessageQueuePut(ctx->screen_q, &scr, 0, 0);
-                maybe_log_sample(ctx);
-            }
-            break;
-
-        case APP_MSG_HUM:
-            if (msg->sensor.ok) {
-                ctx->hum = msg->sensor.value;
-                ctx->has_hum = true;
-                scr = (screen_msg_t){ .label = "H", .val = ctx->hum, .unit = "%" };
-                osMessageQueuePut(ctx->screen_q, &scr, 0, 0);
-                maybe_log_sample(ctx);
-            }
-            break;
-
-        case APP_MSG_DATETIME:
-            ctx->has_datetime = msg->datetime.ok;
-            if (msg->datetime.ok) {
-                ctx->datetime = msg->datetime.value;
-            }
-            scr = (screen_msg_t){ .label = "Time" };
-            format_datetime(ctx->has_datetime ? &ctx->datetime : NULL, scr.text, sizeof(scr.text));
-            osMessageQueuePut(ctx->screen_q, &scr, 0, 0);
-            break;
-
         case APP_MSG_CLI_STATUS:
             lcmd = (logger_msg_t){ .type = LOGGER_CMD_STATUS };
             osMessageQueuePut(ctx->logger_q, &lcmd, 0, 0);
@@ -216,7 +184,7 @@ static void process_msg(app_ctx_t *ctx, const app_msg_t *msg)
                      ctx->log_enabled ? "ON" : "OFF",
                      (unsigned)ram_used, (unsigned)msg->log_status.ring_capacity, (unsigned)ram_free,
                      (unsigned long)flash_used, (unsigned long)msg->log_status.flash_capacity, (unsigned long)flash_free);
-            osMessageQueuePut(ctx->cli_out_q, &out, 0, 0);
+            osMessageQueuePut(ctx->cli_q, &out, 0, 0);
             break;
         }
 
@@ -227,7 +195,7 @@ static void process_msg(app_ctx_t *ctx, const app_msg_t *msg)
                 ctx->log_enabled = msg->log_enable;
                 snprintf(out.text, sizeof(out.text), "Logging: %s\r\n", ctx->log_enabled ? "ON" : "OFF");
             }
-            osMessageQueuePut(ctx->cli_out_q, &out, 0, 0);
+            osMessageQueuePut(ctx->cli_q, &out, 0, 0);
             break;
 
         case APP_MSG_CLI_FLUSH:
@@ -254,7 +222,7 @@ static void process_msg(app_ctx_t *ctx, const app_msg_t *msg)
             snprintf(out.text, sizeof(out.text), "WARN: Flash full (%lu/%lu), logging stopped\r\n",
                      (unsigned long)msg->log_status.flash_records,
                      (unsigned long)msg->log_status.flash_capacity);
-            osMessageQueuePut(ctx->cli_out_q, &out, 0, 0);
+            osMessageQueuePut(ctx->cli_q, &out, 0, 0);
             break;
 
         case APP_MSG_LOG_FLUSHED:
@@ -266,7 +234,7 @@ static void process_msg(app_ctx_t *ctx, const app_msg_t *msg)
             } else {
                 snprintf(out.text, sizeof(out.text), "ERR: Flash write failed\r\n");
             }
-            osMessageQueuePut(ctx->cli_out_q, &out, 0, 0);
+            osMessageQueuePut(ctx->cli_q, &out, 0, 0);
             break;
 
         case APP_MSG_LOG_ERASED:
@@ -277,39 +245,65 @@ static void process_msg(app_ctx_t *ctx, const app_msg_t *msg)
             } else {
                 snprintf(out.text, sizeof(out.text), "ERR: Flash erase failed\r\n");
             }
-            osMessageQueuePut(ctx->cli_out_q, &out, 0, 0);
+            osMessageQueuePut(ctx->cli_q, &out, 0, 0);
             break;
 
         case APP_MSG_LOG_DUMP_BEGIN:
-            print_dump_begin(ctx->cli_out_q, msg->dump_begin.start, msg->dump_begin.total);
+            print_dump_begin(ctx->cli_q, msg->dump_begin.start, msg->dump_begin.total);
             break;
 
         case APP_MSG_LOG_DUMP_RECORD:
-            print_dump_record(ctx->cli_out_q, msg->dump_record.index, &msg->dump_record.rec);
+            print_dump_record(ctx->cli_q, msg->dump_record.index, &msg->dump_record.rec);
             break;
     }
 }
 
-static void maybe_log_sample(app_ctx_t *ctx)
+static void sample_round(app_ctx_t *ctx)
 {
-    if (!ctx->log_enabled || ctx->flash_full) {
-        return;
+    const uint8_t req = 1;
+    osMessageQueuePut(ctx->sensor_req_q, &req, 0, osWaitForever);
+    osMessageQueuePut(ctx->rtc_req_q, &req, 0, osWaitForever);
+
+    sensor_resp_t sensor = {0};
+    ds1307_resp_t rtc = {0};
+    osMessageQueueGet(ctx->sensor_reply_q, &sensor, NULL, osWaitForever);
+    osMessageQueueGet(ctx->rtc_reply_q, &rtc, NULL, osWaitForever);
+
+    if (sensor.ok) {
+        ctx->temp = sensor.temp_c;
+        ctx->press = sensor.press_hpa;
+        ctx->hum = sensor.hum_pct;
+        show_value(ctx, "T", ctx->temp, "C");
+        show_value(ctx, "P", ctx->press, "hPa");
+        show_value(ctx, "H", ctx->hum, "%");
     }
 
-    if (ctx->has_temp && ctx->has_press && ctx->has_hum) {
-        ctx->has_temp = false;
-        ctx->has_press = false;
-        ctx->has_hum = false;
+    ctx->has_datetime = rtc.ok;
+    if (rtc.ok) {
+        ctx->datetime = rtc.datetime;
+    }
+    screen_msg_t scr = { .label = "Time" };
+    format_datetime(rtc.ok ? &rtc.datetime : NULL, scr.text, sizeof(scr.text));
+    osMessageQueuePut(ctx->screen_q, &scr, 0, 0);
 
-        logger_msg_t sample = {
+    if (sensor.ok && ctx->log_enabled && !ctx->flash_full) {
+        logger_msg_t rec = {
             .type = LOGGER_CMD_SAMPLE,
-            .timestamp = ctx->has_datetime ? log_timestamp_pack(&ctx->datetime) : LOG_TIMESTAMP_NONE,
-            .temp_c = ctx->temp,
-            .press_hpa = ctx->press,
-            .hum_pct = ctx->hum,
+            .timestamp = rtc.ok ? log_timestamp_pack(&rtc.datetime) : LOG_TIMESTAMP_NONE,
+            .temp_c = sensor.temp_c,
+            .press_hpa = sensor.press_hpa,
+            .hum_pct = sensor.hum_pct,
         };
-        osMessageQueuePut(ctx->logger_q, &sample, 0, 0);
+        osMessageQueuePut(ctx->logger_q, &rec, 0, 0);
     }
+}
+
+static void show_value(const app_ctx_t *ctx, const char *label, float val, const char *unit)
+{
+    screen_msg_t scr = { .val = val };
+    snprintf(scr.label, sizeof(scr.label), "%s", label);
+    snprintf(scr.unit, sizeof(scr.unit), "%s", unit);
+    osMessageQueuePut(ctx->screen_q, &scr, 0, 0);
 }
 
 static void format_datetime(const ds1307_datetime_t *dt, char *buf, size_t buf_size)
@@ -329,10 +323,10 @@ static void print_datetime(const app_ctx_t *ctx)
 
     format_datetime(ctx->has_datetime ? &ctx->datetime : NULL, time_str, sizeof(time_str));
     snprintf(out.text, sizeof(out.text), "Time: %s\r\n", time_str);
-    osMessageQueuePut(ctx->cli_out_q, &out, 0, 0);
+    osMessageQueuePut(ctx->cli_q, &out, 0, 0);
 }
 
-static void print_dump_begin(osMessageQueueId_t cli_out_q, uint32_t start, uint32_t total)
+static void print_dump_begin(osMessageQueueId_t cli_q, uint32_t start, uint32_t total)
 {
     cli_tx_msg_t out;
 
@@ -342,10 +336,10 @@ static void print_dump_begin(osMessageQueueId_t cli_out_q, uint32_t start, uint3
         snprintf(out.text, sizeof(out.text), "Dumping %lu records (%lu..%lu of %lu):\r\n",
                  (unsigned long)(total - start), (unsigned long)(start + 1), (unsigned long)total, (unsigned long)total);
     }
-    osMessageQueuePut(cli_out_q, &out, 0, osWaitForever);
+    osMessageQueuePut(cli_q, &out, 0, osWaitForever);
 }
 
-static void print_dump_record(osMessageQueueId_t cli_out_q, uint32_t index, const log_record_t *rec)
+static void print_dump_record(osMessageQueueId_t cli_q, uint32_t index, const log_record_t *rec)
 {
     cli_tx_msg_t out;
 
@@ -372,5 +366,5 @@ static void print_dump_record(osMessageQueueId_t cli_out_q, uint32_t index, cons
              (int)t_whole, (int)t_frac,
              (unsigned long)p_whole, (unsigned long)p_frac,
              (unsigned)h_whole, (unsigned)h_frac);
-    osMessageQueuePut(cli_out_q, &out, 0, osWaitForever);
+    osMessageQueuePut(cli_q, &out, 0, osWaitForever);
 }

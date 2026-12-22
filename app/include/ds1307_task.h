@@ -18,11 +18,16 @@ typedef struct {
 } ds1307_datetime_t;
 
 typedef struct {
+    bool ok;
+    ds1307_datetime_t datetime;
+} ds1307_resp_t;
+
+typedef struct {
     I2C_HandleTypeDef *hi2c;
     uint8_t i2c_addr;
     osMutexId_t i2c_mutex;
-    osMessageQueueId_t out_queue;
-    uint32_t period_ms;
+    osMessageQueueId_t req_q;   // uint8_t, any value: read the clock once
+    osMessageQueueId_t reply_q; // ds1307_resp_t, exactly one per request, also on error
 } ds1307_task_cfg_t;
 
 // These access the bus directly: the caller must hold the I2C mutex once other tasks are running.

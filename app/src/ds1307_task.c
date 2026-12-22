@@ -1,5 +1,4 @@
 #include "ds1307_task.h"
-#include "app_msg.h"
 #include <stdio.h>
 
 #define DS1307_REG_SECONDS  0x00
@@ -94,19 +93,24 @@ void ds1307_task(void *argument)
 {
     const ds1307_task_cfg_t *cfg = (const ds1307_task_cfg_t *)argument;
     if (cfg == NULL || cfg->hi2c == NULL || cfg->i2c_mutex == NULL ||
-        cfg->out_queue == NULL || cfg->period_ms == 0) {
+        cfg->req_q == NULL || cfg->reply_q == NULL) {
         osThreadExit();
         return;
     }
 
-    app_msg_t out = { .type = APP_MSG_DATETIME };
+    uint8_t req;
 
     for (;;) {
+        if (osMessageQueueGet(cfg->req_q, &req, NULL, osWaitForever) != osOK) {
+            continue;
+        }
+
+        ds1307_resp_t resp = {0};
+
         osMutexAcquire(cfg->i2c_mutex, osWaitForever);
-        out.datetime.ok = ds1307_read_datetime(cfg->hi2c, cfg->i2c_addr, &out.datetime.value);
+        resp.ok = ds1307_read_datetime(cfg->hi2c, cfg->i2c_addr, &resp.datetime);
         osMutexRelease(cfg->i2c_mutex);
 
-        osMessageQueuePut(cfg->out_queue, &out, 0, 0);
-        osDelay(cfg->period_ms);
+        osMessageQueuePut(cfg->reply_q, &resp, 0, osWaitForever);
     }
 }
